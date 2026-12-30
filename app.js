@@ -398,6 +398,43 @@ function smoothStep(value) {
   return t * t * (3 - 2 * t);
 }
 
+// Slide an entire curve across its short axis to meet a nearby parallel QR run.
+function alignStroke(points, grid, left, top, step) {
+  const middle = points[Math.floor(points.length / 2)];
+  const first = points[0];
+  const last = points.at(-1);
+  const horizontal = Math.abs(last.x - first.x) >= Math.abs(last.y - first.y);
+  const row = Math.floor((middle.y - top) / step);
+  const column = Math.floor((middle.x - left) / step);
+  let best = Infinity;
+  let shift = 0;
+  for (let i = row - 2; i <= row + 2; i++) {
+    for (let j = column - 2; j <= column + 2; j++) {
+      const cell = grid[i]?.[j];
+      if (!cell || cell.finder) continue;
+      const dx = cell.x - middle.x;
+      const dy = cell.y - middle.y;
+      const across = horizontal ? dy : dx;
+      const along = horizontal ? dx : dy;
+      if (Math.abs(across) > 1.5 * step || Math.abs(along) > step) continue;
+      const parallel = cell.neighbors.some(other =>
+        horizontal ? other.y === cell.y : other.x === cell.x);
+      const cost = Math.hypot(across, along) + (parallel ? 0 : step);
+      if (cost < best) {
+        best = cost;
+        shift = across;
+      }
+    }
+  }
+  const dx = horizontal ? 0 : shift;
+  const dy = horizontal ? shift : 0;
+  for (const point of points) {
+    point.x += dx;
+    point.y += dy;
+  }
+  return { points, dx, dy };
+}
+
 function buildGeometry() {
   const width = stage.clientWidth;
   const height = stage.clientHeight;
@@ -439,10 +476,12 @@ function buildGeometry() {
   const layout = layoutText(source.value, width, height, moduleSize * qr.size);
   drawGlyphs(maskContext, layout, 1);
   const { lines, radius } = traceStrokes(width, height);
+  const inset = QUIET_ZONE * moduleSize;
+  const aligned = lines.map(points =>
+    alignStroke(points, grid, left + inset, top + inset, moduleSize));
   // Whitespace has no ink. Grow the segments from a single central point.
   const inkIndex = spatialIndex(lines.length ? lines.flat() : [{ x: width / 2, y: height / 2 }]);
   const rays = endpointRays(lines);
-  const inset = QUIET_ZONE * moduleSize;
   for (const ray of rays) traceRay(ray, grid, left + inset, top + inset, moduleSize);
   const near = (QUIET_ZONE + 3.5) * moduleSize;
   const far = qrSide - near;
@@ -460,13 +499,13 @@ function buildGeometry() {
     return finders.some(({ cx, cy }) =>
       Math.abs(point.x - cx) <= margin && Math.abs(point.y - cy) <= margin);
   }
-  const curves = lines.map(points => {
+  const curves = aligned.map(({ points, dx, dy }) => {
     const first = points[0];
     const last = points.at(-1);
     const early = points.some(nearFinder);
     const reverse = early && nearFinder(first) !== nearFinder(last)
       ? nearFinder(first) : first.endpoint && !last.endpoint;
-    return { points: reverse ? points.slice().reverse() : points, early };
+    return { points: reverse ? points.slice().reverse() : points, dx, dy, early };
   });
   const paths = makePaths(grid, inkIndex);
   for (const path of paths) {
@@ -482,9 +521,9 @@ function buildGeometry() {
 
 function drawCore(core, fraction, step, radius) {
   const { origin, cx, cy, x, y, distance } = core;
-  const reach = smoothStep((fraction - .56) / .12);
+  const reach = smoothStep((fraction - .62) / .08);
   if (!reach) return;
-  const gather = smoothStep((fraction - .68) / (FINDER_READY - .68));
+  const gather = smoothStep((fraction - .7) / (FINDER_READY - .7));
   const tipX = origin.x + (x - origin.x) * reach;
   const tipY = origin.y + (y - origin.y) * reach;
   const centerX = tipX + (cx - tipX) * gather;
@@ -507,9 +546,9 @@ function drawCore(core, fraction, step, radius) {
 
 function drawFinder(finder, fraction, step, lineRadius) {
   const { cx, cy, origin, x, y, start, direction } = finder;
-  const reach = smoothStep((fraction - .52) / .1);
+  const reach = smoothStep((fraction - .6) / .065);
   if (!reach) return;
-  const outline = smoothStep((fraction - .62) / (FINDER_READY - .62));
+  const outline = smoothStep((fraction - .665) / (FINDER_READY - .665));
   const settle = smoothStep((fraction - .68) / (FINDER_READY - .68));
   drawCore(finder.core, fraction, step, lineRadius);
   const width = 2 * lineRadius * (1 - settle) + step * settle;
@@ -517,7 +556,7 @@ function drawFinder(finder, fraction, step, lineRadius) {
   context.lineJoin = 'miter';
 
   // Both ends stay on the same ray while the stem grows and retracts.
-  const retract = finder.distance ? smoothStep((fraction - .62) / .09) : reach;
+  const retract = finder.distance ? smoothStep((fraction - .665) / .09) : reach;
   if (retract < 1) {
     const dx = x - origin.x;
     const dy = y - origin.y;
@@ -563,7 +602,7 @@ function drawPaths(paths, fraction, step, radius) {
 
   for (const { seeds, ordered, depth, early } of paths) {
     // Longer paths start earlier so that short islands don't appear all at once.
-    const launch = Math.max(.54, Math.min(early ? .63 : .72, .72 - depth * .024));
+    const launch = Math.max(.6, Math.min(early ? .63 : .72, .72 - depth * .024));
     const arrival = launch + .105;
     const reach = smoothStep((fraction - launch) / (arrival - launch));
     if (!reach) continue;
@@ -635,9 +674,14 @@ function paint(fraction, progress) {
   // Retract the old strokes along their own curves as the QR paths grow.
   const retract = smoothStep((fraction - .68) / .21);
   const lineRadius = radius * (1 - .12 * retract);
-  for (const { points, early } of curves) {
+  // All contacts use the aligned coordinates. Undo the remaining offset until
+  // the sliding phase ends, before the first tangent starts extending.
+  const slide = smoothStep((fraction - .48) / .12);
+  for (const { points, dx, dy, early } of curves) {
     const shrink = early ? smoothStep((fraction - .62) / (FINDER_READY - .62)) : retract;
     if (shrink === 1) continue;
+    context.save();
+    context.translate(dx * (slide - 1), dy * (slide - 1));
     const length = (points.length - 1) * (1 - shrink);
     context.lineWidth = 2 * lineRadius * (1 - smoothStep((shrink - .55) / .45));
     context.beginPath();
@@ -650,6 +694,7 @@ function paint(fraction, progress) {
       context.lineTo(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
     }
     context.stroke();
+    context.restore();
   }
   drawPaths(paths, fraction, moduleSize, lineRadius);
   for (const finder of geometry.finders) drawFinder(finder, fraction, moduleSize, lineRadius);
