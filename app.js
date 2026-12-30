@@ -18,6 +18,7 @@ const MAX_BYTES = 2330;
 const QUIET_ZONE = 4;
 const TEXT_COLOR = '#25211e';
 const GRID_END = .4;
+const FINDER_READY = .8;
 const SCAN_START = .9;
 const TEXT_FADE_END = .16;
 const FONT_FAMILY = '"M PLUS Rounded 1c", "Hiragino Maru Gothic ProN", sans-serif';
@@ -247,24 +248,20 @@ function nearest(index, origin) {
   return best;
 }
 
-function strokeExtension(points, index, target, moduleSize) {
-  // Estimate the local tangent across several pixels to smooth out raster steps.
-  const span = Math.max(2, Math.round(moduleSize * .55));
-  const before = points[Math.max(0, index - span)];
-  const after = points[Math.min(points.length - 1, index + span)];
-  const dx = after.x - before.x;
-  const dy = after.y - before.y;
-  const length = Math.hypot(dx, dy);
-  if (!length) return { x: 0, y: 0 };
-
-  const offsetX = target.x - points[index].x;
-  const offsetY = target.y - points[index].y;
-  // Continue outward at endpoints. Inside a curve, choose the nearer tangent direction.
-  let sign = offsetX * dx + offsetY * dy < 0 ? -1 : 1;
-  if (index === 0) sign = -1;
-  if (index === points.length - 1) sign = 1;
-  const reach = Math.min(moduleSize * 1.6, Math.hypot(offsetX, offsetY));
-  return { x: sign * reach * dx / length, y: sign * reach * dy / length };
+function endpointRays(lines) {
+  const rays = [];
+  for (const points of lines) {
+    for (const index of [0, points.length - 1]) {
+      const origin = points[index];
+      if (!origin.endpoint) continue;
+      const span = Math.min(5, points.length - 1);
+      const inside = points[index === 0 ? span : points.length - 1 - span];
+      const dx = origin.x - inside.x;
+      const dy = origin.y - inside.y;
+      if (dx || dy) rays.push({ origin, dx, dy });
+    }
+  }
+  return rays;
 }
 
 // Walk clockwise around the centerline of the 7×7 finder, in units of one side.
@@ -279,35 +276,26 @@ function framePoint(cx, cy, half, position) {
   }
 }
 
-function makeFinder(cx, cy, step, inkIndex, lines) {
-  const half = 3 * step;
+function findContact(cx, cy, half, inkIndex, rays, maxDistance = Infinity) {
   let best = null;
-  // Only free ends can grow. A fork or the middle of a line is not an endpoint.
-  for (const points of lines) {
-    for (const index of [0, points.length - 1]) {
-      const origin = points[index];
-      if (!origin.endpoint) continue;
-      const inside = points[index === 0 ? Math.min(5, points.length - 1) : Math.max(0, index - 5)];
-      const dx = origin.x - inside.x;
-      const dy = origin.y - inside.y;
-      // Intersect the outward tangent ray with each edge, without steering it.
-      for (let side = 0; side < 4; side++) {
-        const a = framePoint(cx, cy, half, side);
-        const b = framePoint(cx, cy, half, side + 1);
-        const vertical = a.x === b.x;
-        const component = vertical ? dx : dy;
-        if (!component) continue;
-        const t = (vertical ? a.x - origin.x : a.y - origin.y) / component;
-        if (t <= 0) continue;
-        const x = origin.x + dx * t;
-        const y = origin.y + dy * t;
-        const u = vertical ? (y - a.y) / (b.y - a.y) : (x - a.x) / (b.x - a.x);
-        if (u < 0 || u > 1) continue;
-        const distance = Math.hypot(dx, dy) * t;
-        if (best && distance >= best.distance) continue;
-        const direction = dx * (b.x - a.x) + dy * (b.y - a.y) < 0 ? -1 : 1;
-        best = { origin, x, y, distance, start: side + u, direction };
-      }
+  for (const { origin, dx, dy } of rays) {
+    // Intersect the outward tangent ray with each edge, without steering it.
+    for (let side = 0; side < 4; side++) {
+      const a = framePoint(cx, cy, half, side);
+      const b = framePoint(cx, cy, half, side + 1);
+      const vertical = a.x === b.x;
+      const component = vertical ? dx : dy;
+      if (!component) continue;
+      const t = (vertical ? a.x - origin.x : a.y - origin.y) / component;
+      if (t <= 0) continue;
+      const x = origin.x + dx * t;
+      const y = origin.y + dy * t;
+      const u = vertical ? (y - a.y) / (b.y - a.y) : (x - a.x) / (b.x - a.x);
+      if (u < 0 || u > 1) continue;
+      const distance = Math.hypot(dx, dy) * t;
+      if (distance > maxDistance || (best && distance >= best.distance)) continue;
+      const direction = dx * (b.x - a.x) + dy * (b.y - a.y) < 0 ? -1 : 1;
+      best = { origin, x, y, distance, start: side + u, direction };
     }
   }
   if (best) return { cx, cy, ...best };
@@ -320,44 +308,89 @@ function makeFinder(cx, cy, step, inkIndex, lines) {
   return { cx, cy, origin, start, direction: 1, ...framePoint(cx, cy, half, start) };
 }
 
-function matchStrokes(lines, targets, moduleSize, inkIndex) {
-  const dotIndex = spatialIndex(targets.slice());
-
-  // Each dot draws from its closest piece of ink. A stroke can supply several dots.
-  const sources = new Map();
-  for (const target of targets) {
-    if (target.finder) continue;
-    const point = nearest(inkIndex, target);
-    target.distance = Math.hypot(target.x - point.x, target.y - point.y);
-    if (!sources.has(point)) sources.set(point, []);
-    sources.get(point).push(target);
-  }
-
-  return lines.map(points => {
-    const parts = [];
-    let run;
-    for (const [i, point] of points.entries()) {
-      // Send surplus ink to the nearest dot, keeping adjacent pieces together.
-      const target = nearest(dotIndex, point);
-      point.nearest = target;
-      const delay = .22 * i / points.length;
-      if (run?.target !== target) {
-        run = { originIndex: i, target, delay };
-        parts.push(run);
+// A straight extension can supply several nearby islands along the same ray.
+function traceRay(ray, grid, left, top, step) {
+  const { origin, dx, dy } = ray;
+  let column = Math.floor((origin.x - left) / step);
+  let row = Math.floor((origin.y - top) / step);
+  const sx = Math.sign(dx);
+  const sy = Math.sign(dy);
+  const speed = Math.hypot(dx, dy);
+  const deltaX = dx ? step / Math.abs(dx) : Infinity;
+  const deltaY = dy ? step / Math.abs(dy) : Infinity;
+  let nextX = dx ? (left + (column + (dx > 0 ? 1 : 0)) * step - origin.x) / dx : Infinity;
+  let nextY = dy ? (top + (row + (dy > 0 ? 1 : 0)) * step - origin.y) / dy : Infinity;
+  let t = 0;
+  while (grid[row]?.[column] !== undefined && t * speed < 4 * step) {
+    const cell = grid[row][column];
+    if (cell?.finder) break;
+    if (cell) {
+      const middle = (t + Math.min(nextX, nextY)) / 2;
+      const distance = middle * speed;
+      if (!cell.hit || distance < cell.hit.distance) {
+        cell.hit = { origin, distance, x: origin.x + dx * middle, y: origin.y + dy * middle };
       }
-      for (const dot of sources.get(point) ?? []) {
-        if (dot === target) {
-          run.originIndex = i;
-        } else {
-          parts.push({ originIndex: i, target: dot, delay });
+    }
+    t = Math.min(nextX, nextY);
+    if (nextX === t) {
+      column += sx;
+      nextX += deltaX;
+    }
+    if (nextY === t) {
+      row += sy;
+      nextY += deltaY;
+    }
+  }
+}
+
+function connectedCells(start) {
+  const cells = [start];
+  start.visited = true;
+  for (const cell of cells) {
+    for (const neighbor of cell.neighbors) {
+      if (neighbor.visited) continue;
+      neighbor.visited = true;
+      cells.push(neighbor);
+    }
+  }
+  return cells;
+}
+
+function makePaths(grid, inkIndex) {
+  const paths = [];
+  for (const cell of grid.flat()) {
+    if (!cell || cell.finder || cell.visited) continue;
+    const cells = connectedCells(cell);
+    // A disconnected island without a tangent contact takes one moving
+    // seed from the nearest stroke, never a separate particle for each cell.
+    let seeds = cells.filter(item => item.hit);
+    if (!seeds.length) {
+      let closest = Infinity;
+      for (const item of cells) {
+        const origin = nearest(inkIndex, item);
+        const distance = Math.hypot(origin.x - item.x, origin.y - item.y);
+        if (distance < closest) {
+          closest = distance;
+          item.origin = origin;
+          seeds = [item];
         }
       }
     }
-    for (const part of parts) {
-      part.extension = strokeExtension(points, part.originIndex, part.target, moduleSize);
+    const ordered = seeds.slice();
+    for (const seed of seeds) seed.depth = 0;
+    // Extend through touching black cells only. Each child starts precisely
+    // when its parent's tip reaches the shared turn.
+    for (const parent of ordered) {
+      for (const next of parent.neighbors) {
+        if (next.depth !== undefined) continue;
+        next.parent = parent;
+        next.depth = parent.depth + 1;
+        ordered.push(next);
+      }
     }
-    return { points, parts };
-  });
+    paths.push({ seeds, ordered, depth: ordered.at(-1).depth });
+  }
+  return paths;
 }
 
 function smoothStep(value) {
@@ -384,7 +417,7 @@ function buildGeometry() {
   const qrSide = qrPixels / dpr;
   const left = Math.floor((canvas.width - qrPixels) / 2) / dpr;
   const top = Math.floor((canvas.height - qrPixels) / 2) / dpr;
-  const targets = [];
+  const grid = Array.from({ length: qr.size }, () => Array(qr.size).fill(null));
   for (let row = 0; row < qr.size; row++) {
     for (let column = 0; column < qr.size; column++) {
       if (!qr.getModule(column, row)) continue;
@@ -392,7 +425,14 @@ function buildGeometry() {
       const y = top + (row + QUIET_ZONE + .5) * moduleSize;
       const finder = (row < 7 && (column < 7 || column >= qr.size - 7))
         || (column < 7 && row >= qr.size - 7);
-      targets.push({ x, y, finder });
+      const cell = { x, y, finder, neighbors: [] };
+      grid[row][column] = cell;
+      if (finder) continue;
+      for (const neighbor of [grid[row - 1]?.[column], grid[row][column - 1]]) {
+        if (!neighbor || neighbor.finder) continue;
+        cell.neighbors.push(neighbor);
+        neighbor.neighbors.push(cell);
+      }
     }
   }
 
@@ -400,28 +440,84 @@ function buildGeometry() {
   drawGlyphs(maskContext, layout, 1);
   const { lines, radius } = traceStrokes(width, height);
   // Whitespace has no ink. Grow the segments from a single central point.
-  if (!lines.length) lines.push([{ x: width / 2, y: height / 2 }]);
-  const inkIndex = spatialIndex(lines.flat());
-  const strokes = matchStrokes(lines, targets, moduleSize, inkIndex);
+  const inkIndex = spatialIndex(lines.length ? lines.flat() : [{ x: width / 2, y: height / 2 }]);
+  const rays = endpointRays(lines);
+  const inset = QUIET_ZONE * moduleSize;
+  for (const ray of rays) traceRay(ray, grid, left + inset, top + inset, moduleSize);
   const near = (QUIET_ZONE + 3.5) * moduleSize;
   const far = qrSide - near;
-  const finders = [[near, near], [far, near], [near, far]].map(([x, y]) =>
-    makeFinder(left + x, top + y, moduleSize, inkIndex, lines));
-  Object.assign(geometry, { left, top, qrSide, moduleSize, strokes, finders, layout, radius });
+  const finders = [[near, near], [far, near], [near, far]].map(([x, y]) => {
+    const cx = left + x;
+    const cy = top + y;
+    const frame = findContact(cx, cy, 3 * moduleSize, inkIndex, rays);
+    const core = findContact(cx, cy, moduleSize, inkIndex, rays, 5 * moduleSize);
+    return { ...frame, core };
+  });
+
+  // Reserve the finder and its separator by retracting the actual curves earlier.
+  const margin = 5 * moduleSize + Math.max(radius, moduleSize / 2) + 1;
+  function nearFinder(point) {
+    return finders.some(({ cx, cy }) =>
+      Math.abs(point.x - cx) <= margin && Math.abs(point.y - cy) <= margin);
+  }
+  const curves = lines.map(points => {
+    const first = points[0];
+    const last = points.at(-1);
+    const early = points.some(nearFinder);
+    const reverse = early && nearFinder(first) !== nearFinder(last)
+      ? nearFinder(first) : first.endpoint && !last.endpoint;
+    return { points: reverse ? points.slice().reverse() : points, early };
+  });
+  const paths = makePaths(grid, inkIndex);
+  for (const path of paths) {
+    path.early = path.seeds.some(seed => {
+      const origin = seed.hit?.origin ?? seed.origin;
+      return finders.some(({ cx, cy }) =>
+        Math.min(origin.x, seed.x) <= cx + margin && Math.max(origin.x, seed.x) >= cx - margin &&
+        Math.min(origin.y, seed.y) <= cy + margin && Math.max(origin.y, seed.y) >= cy - margin);
+    });
+  }
+  Object.assign(geometry, { left, top, qrSide, moduleSize, curves, paths, finders, layout, radius });
+}
+
+function drawCore(core, fraction, step, radius) {
+  const { origin, cx, cy, x, y, distance } = core;
+  const reach = smoothStep((fraction - .56) / .12);
+  if (!reach) return;
+  const gather = smoothStep((fraction - .68) / (FINDER_READY - .68));
+  const tipX = origin.x + (x - origin.x) * reach;
+  const tipY = origin.y + (y - origin.y) * reach;
+  const centerX = tipX + (cx - tipX) * gather;
+  const centerY = tipY + (cy - tipY) * gather;
+  const thickness = 2 * radius * (1 - gather);
+
+  // Feed the center along the endpoint tangent, then draw the tail into its tip.
+  if (distance && gather < 1) {
+    context.lineWidth = thickness;
+    context.beginPath();
+    context.moveTo(origin.x + (cx - origin.x) * gather, origin.y + (cy - origin.y) * gather);
+    context.lineTo(centerX, centerY);
+    context.stroke();
+  }
+  const side = thickness + 3 * step * gather;
+  context.beginPath();
+  context.roundRect(centerX - side / 2, centerY - side / 2, side, side, thickness / 2);
+  context.fill();
 }
 
 function drawFinder(finder, fraction, step, lineRadius) {
   const { cx, cy, origin, x, y, start, direction } = finder;
-  const reach = smoothStep((fraction - .52) / .12);
+  const reach = smoothStep((fraction - .52) / .1);
   if (!reach) return;
-  const outline = smoothStep((fraction - .64) / .22);
-  const settle = smoothStep((fraction - .74) / .15);
+  const outline = smoothStep((fraction - .62) / (FINDER_READY - .62));
+  const settle = smoothStep((fraction - .68) / (FINDER_READY - .68));
+  drawCore(finder.core, fraction, step, lineRadius);
   const width = 2 * lineRadius * (1 - settle) + step * settle;
   context.lineWidth = width;
   context.lineJoin = 'miter';
 
   // Both ends stay on the same ray while the stem grows and retracts.
-  const retract = finder.distance ? smoothStep((fraction - .64) / .09) : reach;
+  const retract = finder.distance ? smoothStep((fraction - .62) / .09) : reach;
   if (retract < 1) {
     const dx = x - origin.x;
     const dy = y - origin.y;
@@ -453,13 +549,65 @@ function drawFinder(finder, fraction, step, lineRadius) {
   }
   context.stroke();
 
-  const side = 3 * step * smoothStep((fraction - .68) / .2);
-  if (side > 0) context.fillRect(cx - side / 2, cy - side / 2, side, side);
+}
+
+function drawPaths(paths, fraction, step, radius) {
+  const ink = new Path2D();
+  const tips = new Path2D();
+  const settle = smoothStep((fraction - .78) / (SCAN_START - .78));
+  const finish = smoothStep((fraction - SCAN_START) / (1 - SCAN_START));
+  const baseWidth = 2 * radius * (1 - settle) + step * settle * (.94 + .06 * finish);
+  const maxWidth = step + Math.max(0, 2 * radius - step) *
+    (1 - smoothStep((fraction - .7) / (FINDER_READY - .7)));
+  const width = Math.min(baseWidth, maxWidth);
+
+  for (const { seeds, ordered, depth, early } of paths) {
+    // Longer paths start earlier so that short islands don't appear all at once.
+    const launch = Math.max(.54, Math.min(early ? .63 : .72, .72 - depth * .024));
+    const arrival = launch + .105;
+    const reach = smoothStep((fraction - launch) / (arrival - launch));
+    if (!reach) continue;
+    const release = early ? FINDER_READY : .88;
+    const retract = smoothStep((fraction - arrival) / (release - arrival));
+    const length = depth * smoothStep((fraction - arrival) / (.895 - arrival));
+
+    for (const seed of seeds) {
+      const contact = seed.hit ?? seed;
+      const origin = contact.origin;
+      const x = origin.x + (contact.x - origin.x) * reach;
+      const y = origin.y + (contact.y - origin.y) * reach;
+      if (seed.hit) {
+        ink.moveTo(origin.x + (seed.x - origin.x) * retract,
+          origin.y + (seed.y - origin.y) * retract);
+        ink.lineTo(x + (seed.x - x) * retract, y + (seed.y - y) * retract);
+      }
+      seed.tipX = x + (seed.x - x) * retract;
+      seed.tipY = y + (seed.y - y) * retract;
+    }
+
+    for (const cell of ordered) {
+      if (cell.parent) {
+        if (length <= cell.depth - 1) break;
+        const t = Math.min(1, length - cell.depth + 1);
+        const { tipX, tipY } = cell.parent;
+        cell.tipX = tipX + (cell.x - tipX) * t;
+        cell.tipY = tipY + (cell.y - tipY) * t;
+        ink.moveTo(tipX, tipY);
+        ink.lineTo(cell.tipX, cell.tipY);
+      }
+      const side = width * reach;
+      const corner = side / 2 * (1 - settle * (.6 + .4 * finish));
+      tips.roundRect(cell.tipX - side / 2, cell.tipY - side / 2, side, side, corner);
+    }
+  }
+  context.lineWidth = width;
+  context.stroke(ink);
+  context.fill(tips);
 }
 
 function paint(fraction, progress) {
   if (!geometry) return;
-  const { width, height, moduleSize, strokes, radius } = geometry;
+  const { width, height, moduleSize, curves, paths, radius } = geometry;
   context.clearRect(0, 0, width + 1, height + 1);
   if (!qr) return;
 
@@ -484,52 +632,26 @@ function paint(fraction, progress) {
   context.lineJoin = 'round';
   context.globalAlpha = 1 - textOpacity;
 
-  const lines = new Path2D();
-  const tips = new Path2D();
-  const tension = Math.sin(Math.PI * smoothStep((progress - TEXT_FADE_END) / (1 - TEXT_FADE_END)));
-  const bend = .26 * smoothStep((fraction - .64) / .24);
-  const pull = bend + (1 - bend) * smoothStep((fraction - .76) / (SCAN_START - .76));
-  const lineRadius = radius * (1 - .12 * tension);
-  const finish = smoothStep((fraction - SCAN_START) / (1 - SCAN_START));
-  const emphasis = smoothStep((fraction - .76) / (SCAN_START - .76)) * (1 - finish);
-  for (const { points, parts } of strokes) {
-    // Keep the entire centerline connected while its tips move into place.
-    for (const point of points) {
-      point.bentX = point.x + (point.nearest.x - point.x) * pull;
-      point.bentY = point.y + (point.nearest.y - point.y) * pull;
+  // Retract the old strokes along their own curves as the QR paths grow.
+  const retract = smoothStep((fraction - .68) / .21);
+  const lineRadius = radius * (1 - .12 * retract);
+  for (const { points, early } of curves) {
+    const shrink = early ? smoothStep((fraction - .62) / (FINDER_READY - .62)) : retract;
+    if (shrink === 1) continue;
+    const length = (points.length - 1) * (1 - shrink);
+    context.lineWidth = 2 * lineRadius * (1 - smoothStep((shrink - .55) / .45));
+    context.beginPath();
+    context.moveTo(points[0].x, points[0].y);
+    if (points.length === 1) context.arc(points[0].x, points[0].y, .01, 0, Math.PI * 2);
+    for (let i = 1; i <= Math.ceil(length); i++) {
+      const a = points[i - 1];
+      const b = points[i];
+      const t = Math.min(1, length - i + 1);
+      context.lineTo(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
     }
-    lines.moveTo(points[0].bentX, points[0].bentY);
-    for (const point of points) lines.lineTo(point.bentX, point.bentY);
-    for (const { originIndex, extension, target, delay } of parts) {
-      if (target.finder) continue;
-      const origin = points[originIndex];
-      const phase = (progress - delay) / (1 - delay);
-      const release = .75 + delay * (SCAN_START - .75);
-      const travel = smoothStep((fraction - release) / (SCAN_START - release));
-      const stretch = smoothStep(phase / .65) * (1 - travel);
-      const baseX = origin.x + (target.x - origin.x) * (bend + (1 - bend) * travel);
-      const baseY = origin.y + (target.y - origin.y) * (bend + (1 - bend) * travel);
-      const tipX = baseX + extension.x * stretch;
-      const tipY = baseY + extension.y * stretch;
-
-      lines.moveTo(baseX, baseY);
-      lines.lineTo(tipX, tipY);
-      // Short stretches keep more of the original ink. Longer ones narrow
-      // and round off, then all tips square up to the full module size.
-      const near = target.distance <= Math.max(radius, moduleSize * .48);
-      const inset = near ? 0 : .08 * emphasis;
-      const side = 2 * lineRadius * (1 - travel) + moduleSize * (1 - inset) * travel;
-      const corner = side * ((1 - travel) / 2 + inset * 2 * travel);
-      if (corner > 0) tips.roundRect(tipX - side / 2, tipY - side / 2, side, side, corner);
-      else tips.rect(tipX - side / 2, tipY - side / 2, side, side);
-    }
+    context.stroke();
   }
-  if (fraction < SCAN_START) {
-    const thin = smoothStep((fraction - .79) / (SCAN_START - .79));
-    context.lineWidth = 2 * lineRadius * (1 - thin);
-    context.stroke(lines);
-  }
-  context.fill(tips);
+  drawPaths(paths, fraction, moduleSize, lineRadius);
   for (const finder of geometry.finders) drawFinder(finder, fraction, moduleSize, lineRadius);
   context.globalAlpha = 1;
 }
