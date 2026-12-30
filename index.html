@@ -3,17 +3,15 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f4f4ef">
-  <title>文字とQR</title>
+  <meta name="theme-color" content="#ffffff">
+  <title>STR2QR</title>
   <link rel="stylesheet" href="./styles.css">
   <script type="module" src="./app.js"></script>
 </head>
 <body>
   <main class="shell">
     <header class="intro">
-      <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>STR TO QR</div>
-      <h1>文字とQR<span class="title-period">.</span></h1>
-      <p>入力した文字が、スライダーを動かすとQRコードに変わります。</p>
+      <h1 class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>STR2QR</h1>
     </header>
 
     <div class="workspace">
@@ -23,7 +21,7 @@
             <label for="source">変換する文字列</label>
             <span class="field-meta" id="byte-count">0 / 2330 B</span>
           </div>
-          <textarea id="source" rows="4" aria-describedby="byte-count input-error" placeholder="文字列を入力">こんにちは、世界！</textarea>
+          <textarea id="source" rows="2" aria-describedby="byte-count input-error" placeholder="文字列を入力">こんにちは、世界！</textarea>
           <p id="input-error" class="error" role="status" hidden></p>
         </div>
 
@@ -32,11 +30,10 @@
             <label for="progress">変形の度合い</label>
             <output id="progress-value" for="progress">0%</output>
           </div>
-          <input id="progress" type="range" min="0" max="100" value="0" aria-valuetext="0%（文字列）">
+          <input id="progress" type="range" min="0" max="100" step="1" value="0" aria-valuetext="0%（文字列）">
           <div class="range-labels" aria-hidden="true">
             <span>文字列</span><span>QRコード</span>
           </div>
-          <p class="slider-hint">100%で、入力した文字列を読み取れます。</p>
         </div>
       </section>
 

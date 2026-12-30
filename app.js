@@ -16,9 +16,11 @@ const maskContext = mask.getContext('2d', { willReadFrequently: true });
 
 const MAX_BYTES = 2330;
 const QUIET_ZONE = 4;
-const DOT_RADIUS = .55;
-const FINDER_DOT_RADIUS = .64;
-const TEXT_COLOR = '#232522';
+const TEXT_COLOR = '#25211e';
+const GRID_END = .4;
+const SCAN_START = .9;
+const TEXT_FADE_END = .16;
+const FONT_FAMILY = '-apple-system, BlinkMacSystemFont, "Hiragino Sans", "Yu Gothic", sans-serif';
 const encoder = new TextEncoder();
 const segmenter = typeof Intl.Segmenter === 'function'
   ? new Intl.Segmenter('ja', { granularity: 'grapheme' })
@@ -31,20 +33,24 @@ let frame;
 function wrapText(paragraphs, maxWidth) {
   const lines = [];
   for (const paragraph of paragraphs) {
-    let line = '';
+    let line = [];
+    let lineWidth = 0;
     for (const character of paragraph) {
-      if (line && maskContext.measureText(line + character).width > maxWidth) {
+      const advance = maskContext.measureText(character).width;
+      if (line.length && lineWidth + advance > maxWidth) {
         lines.push(line);
-        line = '';
+        line = [];
+        lineWidth = 0;
       }
-      line += character;
+      line.push({ character, advance });
+      lineWidth += advance;
     }
     lines.push(line);
   }
   return lines;
 }
 
-function makeTextMask(value, width, height) {
+function layoutText(value, width, height, side) {
   mask.width = width;
   mask.height = height;
   const paragraphs = value.split('\n').map(paragraph => segmenter
@@ -57,7 +63,7 @@ function makeTextMask(value, width, height) {
   let lines;
   let lineHeight;
   while (true) {
-    maskContext.font = `700 ${size}px -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Yu Gothic", sans-serif`;
+    maskContext.font = `700 ${size}px ${FONT_FAMILY}`;
     lineHeight = size * 1.32;
     lines = wrapText(paragraphs, maxWidth);
     const shortLineWrapped = paragraphs.length === 1 && paragraphs[0].length <= 12 && lines.length > 1;
@@ -69,49 +75,236 @@ function makeTextMask(value, width, height) {
   const clipped = lines.length > maxLines;
   if (clipped) {
     lines = lines.slice(0, maxLines);
-    lines[maxLines - 1] = '…';
+    lines[maxLines - 1] = [{ character: '…', advance: maskContext.measureText('…').width }];
   }
 
-  maskContext.fillStyle = TEXT_COLOR;
-  maskContext.textAlign = 'center';
-  maskContext.textBaseline = 'middle';
+  const glyphs = [];
   for (const [index, line] of lines.entries()) {
     const y = height / 2 + (index - (lines.length - 1) / 2) * lineHeight;
-    maskContext.fillText(line, width / 2, y);
+    const lineWidth = line.reduce((sum, glyph) => sum + glyph.advance, 0);
+    let x = (width - lineWidth) / 2;
+    for (const { character, advance } of line) {
+      glyphs.push({ character, x: x + advance / 2, y });
+      x += advance;
+    }
   }
-  return clipped;
+
+  const columns = Math.ceil(Math.sqrt(glyphs.length || 1));
+  const rows = Math.ceil(glyphs.length / columns);
+  const cell = side / columns;
+  for (const [i, glyph] of glyphs.entries()) {
+    const row = Math.floor(i / columns);
+    const rowLength = Math.min(columns, glyphs.length - row * columns);
+    glyph.gridX = width / 2 + (i % columns - (rowLength - 1) / 2) * cell;
+    glyph.gridY = height / 2 + (row - (rows - 1) / 2) * cell;
+  }
+  return { glyphs, size, gridSize: cell * .85, clipped };
 }
 
-// Morton order keeps nearby points together as they are matched to QR modules.
-function spatialOrder(x, y, width, height) {
-  const column = Math.floor(x / width * 1023);
-  const row = Math.floor(y / height * 1023);
-  let key = 0;
-  for (let bit = 0; bit < 10; bit++) {
-    key |= ((column >> bit) & 1) << (2 * bit);
-    key |= ((row >> bit) & 1) << (2 * bit + 1);
+function drawGlyphs(ctx, layout, fraction) {
+  const { glyphs, size, gridSize } = layout;
+  // Separate rows before bringing distant letters into the same column.
+  const across = smoothStep(glyphs.length > 2 ? fraction ** 1.4 : fraction);
+  const down = smoothStep(fraction / .68);
+  const fontSize = size + (gridSize - size) * across;
+  ctx.fillStyle = TEXT_COLOR;
+  ctx.font = `700 ${fontSize}px ${FONT_FAMILY}`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (const glyph of glyphs) {
+    const x = glyph.x + (glyph.gridX - glyph.x) * across;
+    const y = glyph.y + (glyph.gridY - glyph.y) * down;
+    ctx.fillText(glyph.character, x, y);
   }
-  return key;
 }
 
-function makeTextPoints(width, height, targetCount) {
+// Thin the rendered glyphs from alternating sides without breaking connections
+// or erasing endpoints (Zhang–Suen thinning).
+function thinGlyphs(ink, width, active) {
+  let changed;
+  do {
+    changed = false;
+    for (let pass = 0; pass < 2; pass++) {
+      const remove = [];
+      for (const i of active) {
+        if (!ink[i]) continue;
+        const n = ink[i - width], ne = ink[i - width + 1];
+        const e = ink[i + 1], se = ink[i + width + 1];
+        const s = ink[i + width], sw = ink[i + width - 1];
+        const w = ink[i - 1], nw = ink[i - width - 1];
+        const count = n + ne + e + se + s + sw + w + nw;
+        if (count < 2 || count > 6) continue;
+        const starts = (!n && ne) + (!ne && e) + (!e && se) + (!se && s)
+          + (!s && sw) + (!sw && w) + (!w && nw) + (!nw && n);
+        if (starts !== 1) continue;
+        const protectedEdge = pass === 0
+          ? (n && e && s) || (e && s && w)
+          : (n && e && w) || (n && s && w);
+        if (!protectedEdge) remove.push(i);
+      }
+      for (const i of remove) ink[i] = 0;
+      if (remove.length) changed = true;
+    }
+  } while (changed);
+}
+
+function traceStrokes(width, height) {
   const pixels = maskContext.getImageData(0, 0, width, height).data;
-  let opaquePixels = 0;
-  for (let alpha = 3; alpha < pixels.length; alpha += 4) {
-    if (pixels[alpha] > 100) opaquePixels++;
+  const ink = new Uint8Array(width * height);
+  const active = [];
+  for (let i = width + 1; i < ink.length - width - 1; i++) {
+    if (pixels[i * 4 + 3] > 100 && i % width && i % width !== width - 1) {
+      ink[i] = 1;
+      active.push(i);
+    }
   }
-  const spacing = Math.max(1, Math.min(6, Math.sqrt(opaquePixels / targetCount)));
-  const points = [];
-  for (let y = spacing / 2; y < height; y += spacing) {
-    for (let x = spacing / 2; x < width; x += spacing) {
-      const alpha = (Math.floor(y) * width + Math.floor(x)) * 4 + 3;
-      if (pixels[alpha] > 100) {
-        points.push({ x, y, order: spatialOrder(x, y, width, height) });
+  thinGlyphs(ink, width, active);
+
+  // Skip diagonal shortcuts around corners. Each edge belongs to one stroke.
+  const graph = new Map();
+  for (const i of active) {
+    if (!ink[i]) continue;
+    const neighbors = new Set();
+    for (const dx of [-1, 1]) {
+      if (ink[i + dx]) neighbors.add(i + dx);
+      for (const dy of [-width, width]) {
+        if (!ink[i + dx] && !ink[i + dy] && ink[i + dx + dy]) neighbors.add(i + dx + dy);
+      }
+    }
+    if (ink[i - width]) neighbors.add(i - width);
+    if (ink[i + width]) neighbors.add(i + width);
+    graph.set(i, neighbors);
+  }
+
+  const strokes = [];
+  const junctions = new Set();
+  for (const [i, neighbors] of graph) {
+    if (neighbors.size !== 2) junctions.add(i);
+    if (!neighbors.size) strokes.push([i]);
+  }
+  // Start at endpoints and forks, then trace any remaining closed loops.
+  for (const starts of [junctions, graph.keys()]) {
+    for (const start of starts) {
+      while (graph.get(start).size) {
+        const line = [start];
+        let current = start;
+        do {
+          const next = graph.get(current).values().next().value;
+          graph.get(current).delete(next);
+          graph.get(next).delete(current);
+          line.push(next);
+          current = next;
+        } while (!junctions.has(current) && graph.get(current).size);
+        strokes.push(line);
       }
     }
   }
-  points.sort((a, b) => a.order - b.order);
-  return { points, size: spacing * .9 };
+
+  const radius = Math.max(.55, active.length / (2 * Math.max(1, graph.size)));
+  const lines = strokes.map(indices =>
+    indices.map(i => ({ x: i % width + .5, y: Math.floor(i / width) + .5 })));
+  return { lines, radius };
+}
+
+// A balanced k-d tree keeps exact nearest-neighbor searches local even for dense QR codes.
+function spatialIndex(points, axis = 'x') {
+  if (!points.length) return null;
+  points.sort((a, b) => a[axis] - b[axis]);
+  const middle = Math.floor(points.length / 2);
+  const next = axis === 'x' ? 'y' : 'x';
+  return {
+    point: points[middle],
+    axis,
+    left: spatialIndex(points.slice(0, middle), next),
+    right: spatialIndex(points.slice(middle + 1), next),
+  };
+}
+
+function nearest(index, origin) {
+  let best;
+  let bestDistance = Infinity;
+  function visit(node) {
+    if (!node) return;
+    const { point, axis, left, right } = node;
+    const dx = origin.x - point.x;
+    const dy = origin.y - point.y;
+    const distance = dx * dx + dy * dy;
+    if (distance < bestDistance) {
+      best = point;
+      bestDistance = distance;
+    }
+    const delta = origin[axis] - point[axis];
+    visit(delta < 0 ? left : right);
+    if (delta * delta < bestDistance) visit(delta < 0 ? right : left);
+  }
+  visit(index);
+  return best;
+}
+
+function strokeExtension(points, index, target, moduleSize) {
+  // Estimate the local tangent across several pixels to smooth out raster steps.
+  const span = Math.max(2, Math.round(moduleSize * .55));
+  const before = points[Math.max(0, index - span)];
+  const after = points[Math.min(points.length - 1, index + span)];
+  const dx = after.x - before.x;
+  const dy = after.y - before.y;
+  const length = Math.hypot(dx, dy);
+  if (!length) return { x: 0, y: 0 };
+
+  const offsetX = target.x - points[index].x;
+  const offsetY = target.y - points[index].y;
+  // Continue outward at endpoints. Inside a curve, choose the nearer tangent direction.
+  let sign = offsetX * dx + offsetY * dy < 0 ? -1 : 1;
+  if (index === 0) sign = -1;
+  if (index === points.length - 1) sign = 1;
+  const reach = Math.min(moduleSize * 1.6, Math.hypot(offsetX, offsetY));
+  return { x: sign * reach * dx / length, y: sign * reach * dy / length };
+}
+
+function matchStrokes(lines, targets, moduleSize) {
+  const dotIndex = spatialIndex(targets.slice());
+  const inkIndex = spatialIndex(lines.flat());
+
+  // Each dot draws from its closest piece of ink. A stroke can supply several dots.
+  const sources = new Map();
+  for (const target of targets) {
+    const point = nearest(inkIndex, target);
+    target.distance = Math.hypot(target.x - point.x, target.y - point.y);
+    if (!sources.has(point)) sources.set(point, []);
+    sources.get(point).push(target);
+  }
+
+  return lines.map(points => {
+    const parts = [];
+    let run;
+    for (const [i, point] of points.entries()) {
+      // Send surplus ink to the nearest dot, keeping adjacent pieces together.
+      const target = nearest(dotIndex, point);
+      point.nearest = target;
+      const delay = .22 * i / points.length;
+      if (run?.target !== target) {
+        run = { start: i, end: i, originIndex: i, target, delay };
+        parts.push(run);
+      }
+      run.end = Math.min(i + 1, points.length - 1);
+      for (const dot of sources.get(point) ?? []) {
+        if (dot === target) {
+          run.originIndex = i;
+        } else {
+          parts.push({ start: i, end: i, originIndex: i, target: dot, delay });
+        }
+      }
+    }
+    for (const part of parts) {
+      part.extension = strokeExtension(points, part.originIndex, part.target, moduleSize);
+    }
+    return { points, parts };
+  });
+}
+
+function smoothStep(value) {
+  const t = Math.max(0, Math.min(1, value));
+  return t * t * (3 - 2 * t);
 }
 
 function buildGeometry() {
@@ -139,110 +332,105 @@ function buildGeometry() {
       if (!qr.getModule(column, row)) continue;
       const x = left + (column + QUIET_ZONE + .5) * moduleSize;
       const y = top + (row + QUIET_ZONE + .5) * moduleSize;
-      // Dots that move into a finder pattern fade into its continuous ring.
-      const inFinder = (row < 7 && (column < 7 || column >= qr.size - 7))
+      const finder = (row < 7 && (column < 7 || column >= qr.size - 7))
         || (column < 7 && row >= qr.size - 7);
-      const radius = moduleSize * (inFinder ? FINDER_DOT_RADIUS : DOT_RADIUS);
-      targets.push({ x, y, radius, inFinder, order: spatialOrder(x, y, width, height) });
+      targets.push({ x, y, finder });
     }
   }
-  targets.sort((a, b) => a.order - b.order);
 
-  const clipped = makeTextMask(source.value, width, height);
-  const text = makeTextPoints(width, height, targets.length);
-  const particleCount = Math.max(text.points.length, targets.length);
-  const particles = Array.from({ length: particleCount }, (_, index) => {
-    const from = text.points[Math.floor(index * text.points.length / particleCount)];
-    const to = targets[Math.floor(index * targets.length / particleCount)];
-    return { from: from ?? to, to };
-  });
-  Object.assign(geometry, { left, top, qrSide, moduleSize, targets, particles, clipped, text });
+  const layout = layoutText(source.value, width, height, moduleSize * qr.size);
+  drawGlyphs(maskContext, layout, 1);
+  const { lines, radius } = traceStrokes(width, height);
+  // Whitespace has no ink. Grow the segments from a single central point.
+  if (!lines.length) lines.push([{ x: width / 2, y: height / 2 }]);
+  const strokes = matchStrokes(lines, targets, moduleSize);
+  Object.assign(geometry, { left, top, qrSide, moduleSize, strokes, layout, radius });
 }
 
-function paintFinders() {
-  const { left, top, moduleSize } = geometry;
-  const near = QUIET_ZONE;
-  const far = QUIET_ZONE + qr.size - 7;
-  const cornerRadius = .65 * moduleSize;
-  for (const [column, row] of [[near, near], [far, near], [near, far]]) {
-    const x = left + column * moduleSize;
-    const y = top + row * moduleSize;
-    const finder = new Path2D();
-    for (const inset of [0, 1, 2]) {
-      const offset = inset * moduleSize;
-      const side = (7 - 2 * inset) * moduleSize;
-      finder.roundRect(x + offset, y + offset, side, side, cornerRadius);
-    }
-    context.fill(finder, 'evenodd');
-  }
-}
-
-function paint(progress) {
+function paint(fraction, progress) {
   if (!geometry) return;
-  const { width, height, left, top, qrSide, targets, particles, text } = geometry;
+  const { width, height, moduleSize, strokes, radius } = geometry;
   context.clearRect(0, 0, width + 1, height + 1);
   if (!qr) return;
 
-  if (progress === 1) {
-    context.fillStyle = '#fff';
-    context.fillRect(left, top, qrSide, qrSide);
-    context.fillStyle = '#000';
-    context.beginPath();
-    for (const { x, y, radius, inFinder } of targets) {
-      if (inFinder) continue;
-      context.moveTo(x + radius, y);
-      context.arc(x, y, radius, 0, Math.PI * 2);
-    }
-    context.fill();
-    paintFinders();
+  if (fraction <= GRID_END) {
+    drawGlyphs(context, geometry.layout, fraction / GRID_END);
     return;
   }
 
-  const textOpacity = Math.max(0, 1 - progress / .15);
+  const { left, top, qrSide } = geometry;
+  context.fillStyle = '#fff';
+  context.fillRect(left, top, qrSide, qrSide);
+  const textOpacity = 1 - smoothStep(progress / TEXT_FADE_END);
   if (textOpacity > 0) {
     context.globalAlpha = textOpacity;
-    context.drawImage(mask, 0, 0);
+    drawGlyphs(context, geometry.layout, 1);
     context.globalAlpha = 1;
   }
-  if (progress === 0) return;
 
-  const whiteOpacity = Math.max(0, (progress - .72) / .28);
-  if (whiteOpacity > 0) {
-    context.globalAlpha = whiteOpacity;
-    context.fillStyle = '#fff';
-    context.fillRect(left, top, qrSide, qrSide);
-  }
+  const shade = Math.round(35 * (1 - smoothStep(progress)));
+  context.fillStyle = context.strokeStyle = `rgb(${shade}, ${shade}, ${shade})`;
+  context.lineCap = 'round';
+  context.lineJoin = 'round';
+  context.globalAlpha = 1 - textOpacity;
 
-  const t = progress * progress * (3 - 2 * progress);
-  const startRadius = text.size / 2;
-  const shade = Math.round(35 * (1 - t));
-  const dotOpacity = text.points.length > 0 ? 1 - textOpacity : progress;
-  const finderOpacity = Math.max(0, (progress - .88) / .12);
-  context.fillStyle = `rgb(${shade}, ${shade}, ${shade})`;
-  context.globalAlpha = dotOpacity;
-  const dots = new Path2D();
-  const finderDots = new Path2D();
-  for (const { from, to } of particles) {
-    const x = from.x + (to.x - from.x) * t;
-    const y = from.y + (to.y - from.y) * t;
-    const radius = startRadius + (to.radius - startRadius) * t;
-    const path = to.inFinder ? finderDots : dots;
-    path.moveTo(x + radius, y);
-    path.arc(x, y, radius, 0, Math.PI * 2);
+  const lines = new Path2D();
+  const tips = new Path2D();
+  const tension = Math.sin(Math.PI * progress);
+  const bend = .26 * smoothStep((progress - .24) / .64);
+  const lineRadius = radius * (1 - .4 * tension);
+  const finish = smoothStep((fraction - SCAN_START) / (1 - SCAN_START));
+  const emphasis = smoothStep((fraction - .76) / (SCAN_START - .76)) * (1 - finish);
+  for (const { points, parts } of strokes) {
+    // Adjacent segments share their deformed endpoints until the final release.
+    for (const point of points) {
+      point.bentX = point.x + (point.nearest.x - point.x) * bend;
+      point.bentY = point.y + (point.nearest.y - point.y) * bend;
+    }
+    for (const { start, end, originIndex, extension, target, delay } of parts) {
+      const origin = points[originIndex];
+      const phase = (progress - delay) / (1 - delay);
+      const release = .75 + delay * (SCAN_START - .75);
+      const travel = smoothStep((fraction - release) / (SCAN_START - release));
+      const stretch = smoothStep(phase / .65) * (1 - travel);
+      const baseX = origin.bentX + (target.x - origin.bentX) * travel;
+      const baseY = origin.bentY + (target.y - origin.bentY) * travel;
+      const tipX = baseX + extension.x * stretch;
+      const tipY = baseY + extension.y * stretch;
+
+      lines.moveTo(baseX, baseY);
+      lines.lineTo(tipX, tipY);
+      for (let i = start; i <= end; i++) {
+        const x = points[i].bentX + (target.x - points[i].bentX) * travel;
+        const y = points[i].bentY + (target.y - points[i].bentY) * travel;
+        if (i === start) lines.moveTo(x, y);
+        else lines.lineTo(x, y);
+      }
+
+      // Short stretches keep more of the original ink. Longer ones narrow
+      // and round off, then all tips square up to the full module size.
+      const near = target.distance <= Math.max(radius, moduleSize * .48);
+      const inset = target.finder || near ? 0 : .08 * emphasis;
+      const side = 2 * lineRadius * (1 - travel) + moduleSize * (1 - inset) * travel;
+      const corner = side * ((1 - travel) / 2 + inset * 2 * travel);
+      if (corner > 0) tips.roundRect(tipX - side / 2, tipY - side / 2, side, side, corner);
+      else tips.rect(tipX - side / 2, tipY - side / 2, side, side);
+    }
   }
-  context.fill(dots);
-  context.globalAlpha = dotOpacity * (1 - finderOpacity);
-  context.fill(finderDots);
-  if (finderOpacity > 0) {
-    context.globalAlpha = finderOpacity;
-    paintFinders();
+  if (fraction < SCAN_START) {
+    const thin = smoothStep((fraction - .79) / (SCAN_START - .79));
+    context.lineWidth = 2 * lineRadius * (1 - thin);
+    context.stroke(lines);
   }
+  context.fill(tips);
   context.globalAlpha = 1;
 }
 
 function render() {
   const amount = Number(slider.value);
-  const status = amount === 0 ? '文字列' : amount === 100 ? 'QRコード' : '変形中';
+  const fraction = amount / 100;
+  const progress = (fraction - GRID_END) / (1 - GRID_END);
+  const status = amount === 0 ? '文字列' : fraction >= SCAN_START ? 'QRコード' : '変形中';
   progressValue.value = `${amount}%`;
   slider.style.setProperty('--progress', progressValue.value);
   slider.setAttribute('aria-valuetext', `${amount}%（${status}）`);
@@ -252,9 +440,9 @@ function render() {
   canvas.setAttribute('aria-hidden', String(!qr));
   empty.hidden = Boolean(qr);
   empty.textContent = source.value ? '変換できる文字列を入力してください。' : '文字列を入力すると、ここに表示されます。';
-  excerpt.hidden = !qr || !geometry?.clipped || amount >= 15;
+  excerpt.hidden = !qr || !geometry?.layout?.clipped || progress >= TEXT_FADE_END;
   cancelAnimationFrame(frame);
-  frame = requestAnimationFrame(() => paint(amount / 100));
+  frame = requestAnimationFrame(() => paint(fraction, progress));
 }
 
 function updateSource() {
