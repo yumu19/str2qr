@@ -489,7 +489,7 @@ function buildGeometry() {
     const cx = left + x;
     const cy = top + y;
     const frame = findContact(cx, cy, 3 * moduleSize, inkIndex, rays);
-    const core = findContact(cx, cy, moduleSize, inkIndex, rays, 5 * moduleSize);
+    const core = makeCore(cx, cy, moduleSize, radius, inkIndex, rays);
     return { ...frame, core };
   });
 
@@ -519,39 +519,88 @@ function buildGeometry() {
   Object.assign(geometry, { left, top, qrSide, moduleSize, curves, paths, finders, layout, radius });
 }
 
-function drawCore(core, fraction, step, radius) {
-  const { origin, cx, cy, x, y, distance } = core;
-  const reach = smoothStep((fraction - .62) / .08);
-  if (!reach) return;
-  const gather = smoothStep((fraction - .7) / (FINDER_READY - .7));
-  const tipX = origin.x + (x - origin.x) * reach;
-  const tipY = origin.y + (y - origin.y) * reach;
-  const centerX = tipX + (cx - tipX) * gather;
-  const centerY = tipY + (cy - tipY) * gather;
-  const thickness = 2 * radius * (1 - gather);
-
-  // Feed the center along the endpoint tangent, then draw the tail into its tip.
-  if (distance && gather < 1) {
-    context.lineWidth = thickness;
-    context.beginPath();
-    context.moveTo(origin.x + (cx - origin.x) * gather, origin.y + (cy - origin.y) * gather);
-    context.lineTo(centerX, centerY);
-    context.stroke();
+// Fit the turns to the original pen width, allowing adjacent passes to overlap.
+function makeCore(cx, cy, step, radius, inkIndex, rays) {
+  const size = 3 * step;
+  const width = Math.min(2 * radius, size / 2);
+  const half = (size - width) / 2;
+  const spans = Math.max(2, Math.ceil(size / width) - 1);
+  const pitch = 2 * half / spans;
+  const contact = findContact(cx, cy, half, inkIndex, rays, 5 * step);
+  const { start, direction } = contact;
+  const corner = direction > 0 ? Math.ceil(start) : Math.floor(start);
+  let point = framePoint(cx, cy, half, corner);
+  const path = [contact, point];
+  let length = Math.hypot(point.x - contact.x, point.y - contact.y);
+  let heading = corner;
+  // Three full sides, then shorten the run by one pitch every two turns.
+  for (let turn = 0; turn <= 2 * spans; turn++) {
+    const count = spans - Math.floor(Math.max(0, turn - 1) / 2);
+    const a = framePoint(0, 0, .5, heading);
+    heading += direction;
+    const b = framePoint(0, 0, .5, heading);
+    const run = count * pitch;
+    point = { x: point.x + (b.x - a.x) * run, y: point.y + (b.y - a.y) * run };
+    length += run;
+    path.push(point);
   }
-  const side = thickness + 3 * step * gather;
-  context.beginPath();
-  context.roundRect(centerX - side / 2, centerY - side / 2, side, side, thickness / 2);
-  context.fill();
+  return { contact, width, path, length };
 }
 
-function drawFinder(finder, fraction, step, lineRadius) {
+function drawCore(core, fraction, radius) {
+  const { contact, width, path, length } = core;
+  const { origin, x, y, distance } = contact;
+  const reach = smoothStep((fraction - .6) / .055);
+  if (!reach) return;
+
+  const retract = smoothStep((fraction - .655) / .075);
+  if (retract < 1) {
+    const tipX = origin.x + (x - origin.x) * reach;
+    const tipY = origin.y + (y - origin.y) * reach;
+    context.beginPath();
+    if (distance) {
+      context.lineWidth = 2 * radius;
+      context.moveTo(origin.x + (x - origin.x) * retract, origin.y + (y - origin.y) * retract);
+      context.lineTo(tipX, tipY);
+      context.stroke();
+    } else if (reach < 1) {
+      context.arc(tipX, tipY, radius, 0, Math.PI * 2);
+      context.fill();
+    }
+  }
+  if (reach < 1) return;
+
+  // Advance by arc length so short inner turns take less time than outer ones.
+  const wind = smoothStep((fraction - .655) / .125);
+  const settle = smoothStep((fraction - .758) / (FINDER_READY - .758));
+  let remaining = length * wind;
+  context.save();
+  context.lineCap = 'square';
+  context.lineJoin = 'miter';
+  context.lineWidth = 2 * radius + (width - 2 * radius) * settle;
+  context.beginPath();
+  context.moveTo(x, y);
+  for (let i = 1; i < path.length && remaining > 0; i++) {
+    const a = path[i - 1];
+    const b = path[i];
+    const run = Math.abs(b.x - a.x) + Math.abs(b.y - a.y);
+    if (!run) continue;
+    const t = Math.min(1, remaining / run);
+    context.lineTo(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+    remaining -= run;
+  }
+  context.stroke();
+  context.restore();
+}
+
+function drawFinder(finder, fraction, step, radius) {
   const { cx, cy, origin, x, y, start, direction } = finder;
   const reach = smoothStep((fraction - .6) / .065);
   if (!reach) return;
   const outline = smoothStep((fraction - .665) / (FINDER_READY - .665));
   const settle = smoothStep((fraction - .68) / (FINDER_READY - .68));
-  drawCore(finder.core, fraction, step, lineRadius);
-  const width = 2 * lineRadius * (1 - settle) + step * settle;
+  drawCore(finder.core, fraction, radius);
+  const width = 2 * radius * (1 - settle) + step * settle;
   context.lineWidth = width;
   context.lineJoin = 'miter';
 
@@ -566,7 +615,7 @@ function drawFinder(finder, fraction, step, lineRadius) {
     context.stroke();
     if (!finder.distance) {
       context.beginPath();
-      context.arc(origin.x + dx * reach, origin.y + dy * reach, lineRadius, 0, Math.PI * 2);
+      context.arc(origin.x + dx * reach, origin.y + dy * reach, radius, 0, Math.PI * 2);
       context.fill();
     }
   }
@@ -673,7 +722,6 @@ function paint(fraction, progress) {
 
   // Retract the old strokes along their own curves as the QR paths grow.
   const retract = smoothStep((fraction - .68) / .21);
-  const lineRadius = radius * (1 - .12 * retract);
   // All contacts use the aligned coordinates. Undo the remaining offset until
   // the sliding phase ends, before the first tangent starts extending.
   const slide = smoothStep((fraction - .48) / .12);
@@ -683,7 +731,7 @@ function paint(fraction, progress) {
     context.save();
     context.translate(dx * (slide - 1), dy * (slide - 1));
     const length = (points.length - 1) * (1 - shrink);
-    context.lineWidth = 2 * lineRadius * (1 - smoothStep((shrink - .55) / .45));
+    context.lineWidth = 2 * radius * (1 - smoothStep((shrink - .55) / .45));
     context.beginPath();
     context.moveTo(points[0].x, points[0].y);
     if (points.length === 1) context.arc(points[0].x, points[0].y, .01, 0, Math.PI * 2);
@@ -696,8 +744,8 @@ function paint(fraction, progress) {
     context.stroke();
     context.restore();
   }
-  drawPaths(paths, fraction, moduleSize, lineRadius);
-  for (const finder of geometry.finders) drawFinder(finder, fraction, moduleSize, lineRadius);
+  drawPaths(paths, fraction, moduleSize, radius);
+  for (const finder of geometry.finders) drawFinder(finder, fraction, moduleSize, radius);
   context.globalAlpha = 1;
 }
 
