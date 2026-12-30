@@ -1,3 +1,9 @@
+@font-face {
+  font-family: "M PLUS Rounded 1c";
+  src: url("./vendor/MPLUSRounded1c-Regular.woff") format("woff");
+  font-display: swap;
+}
+
 :root {
   color-scheme: light;
   font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Yu Gothic", Meiryo, sans-serif;

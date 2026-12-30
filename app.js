@@ -20,7 +20,7 @@ const TEXT_COLOR = '#25211e';
 const GRID_END = .4;
 const SCAN_START = .9;
 const TEXT_FADE_END = .16;
-const FONT_FAMILY = '-apple-system, BlinkMacSystemFont, "Hiragino Sans", "Yu Gothic", sans-serif';
+const FONT_FAMILY = '"M PLUS Rounded 1c", "Hiragino Maru Gothic ProN", sans-serif';
 const encoder = new TextEncoder();
 const segmenter = typeof Intl.Segmenter === 'function'
   ? new Intl.Segmenter('ja', { granularity: 'grapheme' })
@@ -29,6 +29,10 @@ const segmenter = typeof Intl.Segmenter === 'function'
 let qr = null;
 let geometry;
 let frame;
+
+function previewFont(size) {
+  return `400 ${size}px ${FONT_FAMILY}`;
+}
 
 function wrapText(paragraphs, maxWidth) {
   const lines = [];
@@ -63,7 +67,7 @@ function layoutText(value, width, height, side) {
   let lines;
   let lineHeight;
   while (true) {
-    maskContext.font = `700 ${size}px ${FONT_FAMILY}`;
+    maskContext.font = previewFont(size);
     lineHeight = size * 1.32;
     lines = wrapText(paragraphs, maxWidth);
     const shortLineWrapped = paragraphs.length === 1 && paragraphs[0].length <= 12 && lines.length > 1;
@@ -108,7 +112,7 @@ function drawGlyphs(ctx, layout, fraction) {
   const down = smoothStep(fraction / .68);
   const fontSize = size + (gridSize - size) * across;
   ctx.fillStyle = TEXT_COLOR;
-  ctx.font = `700 ${fontSize}px ${FONT_FAMILY}`;
+  ctx.font = previewFont(fontSize);
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   for (const glyph of glyphs) {
@@ -178,7 +182,9 @@ function traceStrokes(width, height) {
 
   const strokes = [];
   const junctions = new Set();
+  const endpoints = new Set();
   for (const [i, neighbors] of graph) {
+    if (neighbors.size === 1) endpoints.add(i);
     if (neighbors.size !== 2) junctions.add(i);
     if (!neighbors.size) strokes.push([i]);
   }
@@ -202,7 +208,7 @@ function traceStrokes(width, height) {
 
   const radius = Math.max(.55, active.length / (2 * Math.max(1, graph.size)));
   const lines = strokes.map(indices =>
-    indices.map(i => ({ x: i % width + .5, y: Math.floor(i / width) + .5 })));
+    indices.map(i => ({ x: i % width + .5, y: Math.floor(i / width) + .5, endpoint: endpoints.has(i) })));
   return { lines, radius };
 }
 
@@ -261,13 +267,66 @@ function strokeExtension(points, index, target, moduleSize) {
   return { x: sign * reach * dx / length, y: sign * reach * dy / length };
 }
 
-function matchStrokes(lines, targets, moduleSize) {
+// Walk clockwise around the centerline of the 7×7 finder, in units of one side.
+function framePoint(cx, cy, half, position) {
+  const side = (Math.floor(position) % 4 + 4) % 4;
+  const offset = (2 * (position - Math.floor(position)) - 1) * half;
+  switch (side) {
+    case 0: return { x: cx + offset, y: cy - half };
+    case 1: return { x: cx + half, y: cy + offset };
+    case 2: return { x: cx - offset, y: cy + half };
+    default: return { x: cx - half, y: cy - offset };
+  }
+}
+
+function makeFinder(cx, cy, step, inkIndex, lines) {
+  const half = 3 * step;
+  let best = null;
+  // Only free ends can grow. A fork or the middle of a line is not an endpoint.
+  for (const points of lines) {
+    for (const index of [0, points.length - 1]) {
+      const origin = points[index];
+      if (!origin.endpoint) continue;
+      const inside = points[index === 0 ? Math.min(5, points.length - 1) : Math.max(0, index - 5)];
+      const dx = origin.x - inside.x;
+      const dy = origin.y - inside.y;
+      // Intersect the outward tangent ray with each edge, without steering it.
+      for (let side = 0; side < 4; side++) {
+        const a = framePoint(cx, cy, half, side);
+        const b = framePoint(cx, cy, half, side + 1);
+        const vertical = a.x === b.x;
+        const component = vertical ? dx : dy;
+        if (!component) continue;
+        const t = (vertical ? a.x - origin.x : a.y - origin.y) / component;
+        if (t <= 0) continue;
+        const x = origin.x + dx * t;
+        const y = origin.y + dy * t;
+        const u = vertical ? (y - a.y) / (b.y - a.y) : (x - a.x) / (b.x - a.x);
+        if (u < 0 || u > 1) continue;
+        const distance = Math.hypot(dx, dy) * t;
+        if (best && distance >= best.distance) continue;
+        const direction = dx * (b.x - a.x) + dy * (b.y - a.y) < 0 ? -1 : 1;
+        best = { origin, x, y, distance, start: side + u, direction };
+      }
+    }
+  }
+  if (best) return { cx, cy, ...best };
+
+  // Closed glyphs and isolated dots may have no usable outward ray.
+  // Move a single point to the frame without drawing a connecting branch.
+  const origin = nearest(inkIndex, { x: cx, y: cy });
+  const start = Math.abs(origin.x - cx) > Math.abs(origin.y - cy)
+    ? (origin.x > cx ? 1.5 : 3.5) : (origin.y > cy ? 2.5 : .5);
+  return { cx, cy, origin, start, direction: 1, ...framePoint(cx, cy, half, start) };
+}
+
+function matchStrokes(lines, targets, moduleSize, inkIndex) {
   const dotIndex = spatialIndex(targets.slice());
-  const inkIndex = spatialIndex(lines.flat());
 
   // Each dot draws from its closest piece of ink. A stroke can supply several dots.
   const sources = new Map();
   for (const target of targets) {
+    if (target.finder) continue;
     const point = nearest(inkIndex, target);
     target.distance = Math.hypot(target.x - point.x, target.y - point.y);
     if (!sources.has(point)) sources.set(point, []);
@@ -283,15 +342,14 @@ function matchStrokes(lines, targets, moduleSize) {
       point.nearest = target;
       const delay = .22 * i / points.length;
       if (run?.target !== target) {
-        run = { start: i, end: i, originIndex: i, target, delay };
+        run = { originIndex: i, target, delay };
         parts.push(run);
       }
-      run.end = Math.min(i + 1, points.length - 1);
       for (const dot of sources.get(point) ?? []) {
         if (dot === target) {
           run.originIndex = i;
         } else {
-          parts.push({ start: i, end: i, originIndex: i, target: dot, delay });
+          parts.push({ originIndex: i, target: dot, delay });
         }
       }
     }
@@ -343,8 +401,60 @@ function buildGeometry() {
   const { lines, radius } = traceStrokes(width, height);
   // Whitespace has no ink. Grow the segments from a single central point.
   if (!lines.length) lines.push([{ x: width / 2, y: height / 2 }]);
-  const strokes = matchStrokes(lines, targets, moduleSize);
-  Object.assign(geometry, { left, top, qrSide, moduleSize, strokes, layout, radius });
+  const inkIndex = spatialIndex(lines.flat());
+  const strokes = matchStrokes(lines, targets, moduleSize, inkIndex);
+  const near = (QUIET_ZONE + 3.5) * moduleSize;
+  const far = qrSide - near;
+  const finders = [[near, near], [far, near], [near, far]].map(([x, y]) =>
+    makeFinder(left + x, top + y, moduleSize, inkIndex, lines));
+  Object.assign(geometry, { left, top, qrSide, moduleSize, strokes, finders, layout, radius });
+}
+
+function drawFinder(finder, fraction, step, lineRadius) {
+  const { cx, cy, origin, x, y, start, direction } = finder;
+  const reach = smoothStep((fraction - .52) / .12);
+  if (!reach) return;
+  const outline = smoothStep((fraction - .64) / .22);
+  const settle = smoothStep((fraction - .74) / .15);
+  const width = 2 * lineRadius * (1 - settle) + step * settle;
+  context.lineWidth = width;
+  context.lineJoin = 'miter';
+
+  // Both ends stay on the same ray while the stem grows and retracts.
+  const retract = finder.distance ? smoothStep((fraction - .64) / .09) : reach;
+  if (retract < 1) {
+    const dx = x - origin.x;
+    const dy = y - origin.y;
+    context.beginPath();
+    context.moveTo(origin.x + dx * retract, origin.y + dy * retract);
+    context.lineTo(origin.x + dx * reach, origin.y + dy * reach);
+    context.stroke();
+    if (!finder.distance) {
+      context.beginPath();
+      context.arc(origin.x + dx * reach, origin.y + dy * reach, lineRadius, 0, Math.PI * 2);
+      context.fill();
+    }
+  }
+  if (!outline) return;
+
+  // Continue in one direction around the perimeter, turning only at the frame.
+  const end = start + direction * 4 * outline;
+  const firstCorner = direction > 0 ? Math.floor(start) + 1 : Math.ceil(start) - 1;
+  context.beginPath();
+  context.moveTo(x, y);
+  for (let corner = firstCorner; direction * (end - corner) > 0; corner += direction) {
+    const point = framePoint(cx, cy, 3 * step, corner);
+    context.lineTo(point.x, point.y);
+  }
+  if (outline === 1) context.closePath();
+  else {
+    const tip = framePoint(cx, cy, 3 * step, end);
+    context.lineTo(tip.x, tip.y);
+  }
+  context.stroke();
+
+  const side = 3 * step * smoothStep((fraction - .68) / .2);
+  if (side > 0) context.fillRect(cx - side / 2, cy - side / 2, side, side);
 }
 
 function paint(fraction, progress) {
@@ -376,41 +486,38 @@ function paint(fraction, progress) {
 
   const lines = new Path2D();
   const tips = new Path2D();
-  const tension = Math.sin(Math.PI * progress);
-  const bend = .26 * smoothStep((progress - .24) / .64);
-  const lineRadius = radius * (1 - .4 * tension);
+  const tension = Math.sin(Math.PI * smoothStep((progress - TEXT_FADE_END) / (1 - TEXT_FADE_END)));
+  const bend = .26 * smoothStep((fraction - .64) / .24);
+  const pull = bend + (1 - bend) * smoothStep((fraction - .76) / (SCAN_START - .76));
+  const lineRadius = radius * (1 - .12 * tension);
   const finish = smoothStep((fraction - SCAN_START) / (1 - SCAN_START));
   const emphasis = smoothStep((fraction - .76) / (SCAN_START - .76)) * (1 - finish);
   for (const { points, parts } of strokes) {
-    // Adjacent segments share their deformed endpoints until the final release.
+    // Keep the entire centerline connected while its tips move into place.
     for (const point of points) {
-      point.bentX = point.x + (point.nearest.x - point.x) * bend;
-      point.bentY = point.y + (point.nearest.y - point.y) * bend;
+      point.bentX = point.x + (point.nearest.x - point.x) * pull;
+      point.bentY = point.y + (point.nearest.y - point.y) * pull;
     }
-    for (const { start, end, originIndex, extension, target, delay } of parts) {
+    lines.moveTo(points[0].bentX, points[0].bentY);
+    for (const point of points) lines.lineTo(point.bentX, point.bentY);
+    for (const { originIndex, extension, target, delay } of parts) {
+      if (target.finder) continue;
       const origin = points[originIndex];
       const phase = (progress - delay) / (1 - delay);
       const release = .75 + delay * (SCAN_START - .75);
       const travel = smoothStep((fraction - release) / (SCAN_START - release));
       const stretch = smoothStep(phase / .65) * (1 - travel);
-      const baseX = origin.bentX + (target.x - origin.bentX) * travel;
-      const baseY = origin.bentY + (target.y - origin.bentY) * travel;
+      const baseX = origin.x + (target.x - origin.x) * (bend + (1 - bend) * travel);
+      const baseY = origin.y + (target.y - origin.y) * (bend + (1 - bend) * travel);
       const tipX = baseX + extension.x * stretch;
       const tipY = baseY + extension.y * stretch;
 
       lines.moveTo(baseX, baseY);
       lines.lineTo(tipX, tipY);
-      for (let i = start; i <= end; i++) {
-        const x = points[i].bentX + (target.x - points[i].bentX) * travel;
-        const y = points[i].bentY + (target.y - points[i].bentY) * travel;
-        if (i === start) lines.moveTo(x, y);
-        else lines.lineTo(x, y);
-      }
-
       // Short stretches keep more of the original ink. Longer ones narrow
       // and round off, then all tips square up to the full module size.
       const near = target.distance <= Math.max(radius, moduleSize * .48);
-      const inset = target.finder || near ? 0 : .08 * emphasis;
+      const inset = near ? 0 : .08 * emphasis;
       const side = 2 * lineRadius * (1 - travel) + moduleSize * (1 - inset) * travel;
       const corner = side * ((1 - travel) / 2 + inset * 2 * travel);
       if (corner > 0) tips.roundRect(tipX - side / 2, tipY - side / 2, side, side, corner);
@@ -423,6 +530,7 @@ function paint(fraction, progress) {
     context.stroke(lines);
   }
   context.fill(tips);
+  for (const finder of geometry.finders) drawFinder(finder, fraction, moduleSize, lineRadius);
   context.globalAlpha = 1;
 }
 
@@ -464,8 +572,13 @@ function updateSource() {
 
 source.addEventListener('input', updateSource);
 slider.addEventListener('input', render);
-new ResizeObserver(() => {
+function refreshPreview() {
   buildGeometry();
   render();
-}).observe(stage);
+}
+
+new ResizeObserver(refreshPreview).observe(stage);
 updateSource();
+document.fonts.load(previewFont(16)).then(refreshPreview).catch(() => {
+  console.warn('丸ゴシックの読み込みに失敗したため、代替フォントを使用します。');
+});
