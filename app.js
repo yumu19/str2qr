@@ -2,10 +2,11 @@ import { QrCode, QrSegment } from './vendor/qrcodegen.js';
 
 const source = document.querySelector('#source');
 const slider = document.querySelector('#progress');
+const download = document.querySelector('#download');
+const share = document.querySelector('#share');
 const progressValue = document.querySelector('#progress-value');
 const byteCount = document.querySelector('#byte-count');
 const inputError = document.querySelector('#input-error');
-const previewState = document.querySelector('#preview-state');
 const empty = document.querySelector('#empty');
 const excerpt = document.querySelector('#excerpt');
 const stage = document.querySelector('#stage');
@@ -17,7 +18,8 @@ const maskContext = mask.getContext('2d', { willReadFrequently: true });
 const MAX_BYTES = 2330;
 const QUIET_ZONE = 4;
 const TEXT_COLOR = '#25211e';
-const GRID_END = .4;
+const GRID_END = .1;
+const SLIDE_END = .4;
 const FINDER_READY = .8;
 const SCAN_START = .9;
 const TEXT_FADE_END = .16;
@@ -473,6 +475,16 @@ function buildGeometry() {
     }
   }
 
+  // Round only exposed corners, keeping shared edges solid between black cells.
+  for (const cell of grid.flat()) {
+    if (!cell || cell.finder) continue;
+    const up = cell.neighbors.some(other => other.y < cell.y);
+    const down = cell.neighbors.some(other => other.y > cell.y);
+    const left = cell.neighbors.some(other => other.x < cell.x);
+    const right = cell.neighbors.some(other => other.x > cell.x);
+    cell.corners = [!up && !left, !up && !right, !down && !right, !down && !left];
+  }
+
   const layout = layoutText(source.value, width, height, moduleSize * qr.size);
   drawGlyphs(maskContext, layout, 1);
   const { lines, radius } = traceStrokes(width, height);
@@ -544,16 +556,16 @@ function makeCore(cx, cy, step, radius, inkIndex, rays) {
     length += run;
     path.push(point);
   }
-  return { contact, width, path, length };
+  return { contact, width, path, length, size };
 }
 
 function drawCore(core, fraction, radius) {
-  const { contact, width, path, length } = core;
+  const { contact, width, path, length, size } = core;
   const { origin, x, y, distance } = contact;
-  const reach = smoothStep((fraction - .6) / .055);
+  const reach = smoothStep((fraction - SLIDE_END) / (.51 - SLIDE_END));
   if (!reach) return;
 
-  const retract = smoothStep((fraction - .655) / .075);
+  const retract = smoothStep((fraction - .51) / .15);
   if (retract < 1) {
     const tipX = origin.x + (x - origin.x) * reach;
     const tipY = origin.y + (y - origin.y) * reach;
@@ -571,10 +583,14 @@ function drawCore(core, fraction, radius) {
   if (reach < 1) return;
 
   // Advance by arc length so short inner turns take less time than outer ones.
-  const wind = smoothStep((fraction - .655) / .125);
-  const settle = smoothStep((fraction - .758) / (FINDER_READY - .758));
+  const wind = smoothStep((fraction - .51) / .25);
+  const settle = smoothStep((fraction - .72) / (FINDER_READY - .72));
   let remaining = length * wind;
   context.save();
+  // Square turns keep adjacent passes tight. Round only the outer silhouette.
+  context.beginPath();
+  context.roundRect(contact.cx - size / 2, contact.cy - size / 2, size, size, size * .18);
+  context.clip();
   context.lineCap = 'square';
   context.lineJoin = 'miter';
   context.lineWidth = 2 * radius + (width - 2 * radius) * settle;
@@ -595,17 +611,17 @@ function drawCore(core, fraction, radius) {
 
 function drawFinder(finder, fraction, step, radius) {
   const { cx, cy, origin, x, y, start, direction } = finder;
-  const reach = smoothStep((fraction - .6) / .065);
+  const reach = smoothStep((fraction - SLIDE_END) / (.53 - SLIDE_END));
   if (!reach) return;
-  const outline = smoothStep((fraction - .665) / (FINDER_READY - .665));
-  const settle = smoothStep((fraction - .68) / (FINDER_READY - .68));
+  const outline = smoothStep((fraction - .53) / (FINDER_READY - .53));
+  const settle = smoothStep((fraction - .56) / (FINDER_READY - .56));
   drawCore(finder.core, fraction, radius);
   const width = 2 * radius * (1 - settle) + step * settle;
   context.lineWidth = width;
-  context.lineJoin = 'miter';
+  context.lineJoin = 'round';
 
   // Both ends stay on the same ray while the stem grows and retracts.
-  const retract = finder.distance ? smoothStep((fraction - .665) / .09) : reach;
+  const retract = finder.distance ? smoothStep((fraction - .53) / .18) : reach;
   if (retract < 1) {
     const dx = x - origin.x;
     const dy = y - origin.y;
@@ -651,8 +667,8 @@ function drawPaths(paths, fraction, step, radius) {
 
   for (const { seeds, ordered, depth, early } of paths) {
     // Longer paths start earlier so that short islands don't appear all at once.
-    const launch = Math.max(.6, Math.min(early ? .63 : .72, .72 - depth * .024));
-    const arrival = launch + .105;
+    const launch = Math.max(SLIDE_END, Math.min(early ? .46 : .62, .62 - depth * .04));
+    const arrival = launch + .17;
     const reach = smoothStep((fraction - launch) / (arrival - launch));
     if (!reach) continue;
     const release = early ? FINDER_READY : .88;
@@ -684,8 +700,9 @@ function drawPaths(paths, fraction, step, radius) {
         ink.lineTo(cell.tipX, cell.tipY);
       }
       const side = width * reach;
-      const corner = side / 2 * (1 - settle * (.6 + .4 * finish));
-      tips.roundRect(cell.tipX - side / 2, cell.tipY - side / 2, side, side, corner);
+      const corners = cell.corners.map(exposed =>
+        side * (.5 * (1 - settle) + (exposed ? .36 * settle : 0)));
+      tips.roundRect(cell.tipX - side / 2, cell.tipY - side / 2, side, side, corners);
     }
   }
   context.lineWidth = width;
@@ -693,8 +710,10 @@ function drawPaths(paths, fraction, step, radius) {
   context.fill(tips);
 }
 
-function paint(fraction, progress) {
+function paintCurrent() {
   if (!geometry) return;
+  const fraction = slider.valueAsNumber / 100;
+  const progress = (fraction - GRID_END) / (1 - GRID_END);
   const { width, height, moduleSize, curves, paths, radius } = geometry;
   context.clearRect(0, 0, width + 1, height + 1);
   if (!qr) return;
@@ -721,12 +740,12 @@ function paint(fraction, progress) {
   context.globalAlpha = 1 - textOpacity;
 
   // Retract the old strokes along their own curves as the QR paths grow.
-  const retract = smoothStep((fraction - .68) / .21);
+  const retract = smoothStep((fraction - .56) / .33);
   // All contacts use the aligned coordinates. Undo the remaining offset until
   // the sliding phase ends, before the first tangent starts extending.
-  const slide = smoothStep((fraction - .48) / .12);
+  const slide = smoothStep((fraction - .2) / (SLIDE_END - .2));
   for (const { points, dx, dy, early } of curves) {
-    const shrink = early ? smoothStep((fraction - .62) / (FINDER_READY - .62)) : retract;
+    const shrink = early ? smoothStep((fraction - .44) / (FINDER_READY - .44)) : retract;
     if (shrink === 1) continue;
     context.save();
     context.translate(dx * (slide - 1), dy * (slide - 1));
@@ -757,15 +776,13 @@ function render() {
   progressValue.value = `${amount}%`;
   slider.style.setProperty('--progress', progressValue.value);
   slider.setAttribute('aria-valuetext', `${amount}%（${status}）`);
-  previewState.hidden = !qr;
-  previewState.textContent = status;
   canvas.setAttribute('aria-label', `${status}のプレビュー`);
   canvas.setAttribute('aria-hidden', String(!qr));
   empty.hidden = Boolean(qr);
   empty.textContent = source.value ? '変換できる文字列を入力してください。' : '文字列を入力すると、ここに表示されます。';
   excerpt.hidden = !qr || !geometry?.layout?.clipped || progress >= TEXT_FADE_END;
   cancelAnimationFrame(frame);
-  frame = requestAnimationFrame(() => paint(fraction, progress));
+  frame = requestAnimationFrame(paintCurrent);
 }
 
 function updateSource() {
@@ -781,19 +798,77 @@ function updateSource() {
     ? QrCode.encodeSegments([QrSegment.makeEci(26), QrSegment.makeBytes(bytes)], QrCode.Ecc.MEDIUM)
     : null;
   slider.disabled = !qr;
+  download.disabled = !qr;
+  share.disabled = !qr;
   buildGeometry();
   render();
 }
 
+function restoreState() {
+  clearTimeout(urlTimer);
+  const params = new URLSearchParams(location.search);
+  source.value = params.get('text') ?? source.defaultValue;
+  const amount = Number(params.get('progress'));
+  slider.value = Number.isFinite(amount) ? Math.round(amount) : 0;
+  updateSource();
+}
+
+function stateUrl(url = new URL(location.href)) {
+  url.searchParams.set('text', source.value);
+  url.searchParams.set('progress', slider.value);
+  return url;
+}
+
+// Coalesce rapid slider updates without adding a browser history entry per step.
+let urlTimer;
+function syncUrl() {
+  clearTimeout(urlTimer);
+  history.replaceState(history.state, '', stateUrl());
+}
+
+function downloadImage() {
+  cancelAnimationFrame(frame);
+  paintCurrent();
+  const image = document.createElement('canvas');
+  image.width = canvas.width;
+  image.height = canvas.height;
+  const output = image.getContext('2d');
+  output.fillStyle = '#fff';
+  output.fillRect(0, 0, image.width, image.height);
+  output.drawImage(canvas, 0, 0);
+  const link = document.createElement('a');
+  link.download = `srt2qr-${slider.value}.png`;
+  link.href = image.toDataURL('image/png');
+  link.click();
+}
+
+function shareOnX() {
+  const intent = new URL('https://x.com/intent/tweet');
+  intent.searchParams.set('text', `srt2qr｜変化度 ${slider.value}%`);
+  intent.searchParams.set('url', stateUrl(new URL(location.pathname, location.origin)).href);
+  window.open(intent.href, '_blank', 'noopener,noreferrer');
+}
+
 source.addEventListener('input', updateSource);
 slider.addEventListener('input', render);
+for (const control of [source, slider]) {
+  control.addEventListener('input', () => {
+    clearTimeout(urlTimer);
+    urlTimer = setTimeout(syncUrl, 120);
+  });
+  control.addEventListener('change', syncUrl);
+}
+window.addEventListener('popstate', restoreState);
+download.addEventListener('click', downloadImage);
+share.addEventListener('click', shareOnX);
+
 function refreshPreview() {
   buildGeometry();
   render();
 }
 
 new ResizeObserver(refreshPreview).observe(stage);
-updateSource();
+restoreState();
 document.fonts.load(previewFont(16)).then(refreshPreview).catch(() => {
   console.warn('丸ゴシックの読み込みに失敗したため、代替フォントを使用します。');
 });

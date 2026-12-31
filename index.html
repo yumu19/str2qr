@@ -4,17 +4,34 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#ffffff">
-  <title>STR2QR</title>
+  <title>srt2qr</title>
   <link rel="stylesheet" href="./styles.css">
   <script type="module" src="./app.js"></script>
 </head>
 <body>
   <main class="shell">
     <header class="intro">
-      <h1 class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>STR2QR</h1>
+      <h1 class="brand">
+        <svg class="mark" width="40" height="28" viewBox="0 0 40 28" aria-hidden="true" fill="#000">
+          <path d="M13 2H9Q2 2 2 9v9q0 6 6 6h4M12 16l5 5h4v5h4
+                   M20 15V2h11q7 0 7 6t-7 6h-4l11 12"
+                fill="none" stroke="#000" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+          <rect x="8" y="7" width="6" height="5" rx="1.8"/>
+          <rect x="26" y="6" width="5" height="4" rx="1.5"/>
+        </svg>
+        srt2qr
+      </h1>
     </header>
 
     <div class="workspace">
+      <section class="preview" aria-label="プレビュー">
+        <div class="stage" id="stage">
+          <canvas id="canvas" role="img" aria-label="入力した文字列のプレビュー"></canvas>
+          <p class="empty" id="empty" hidden>文字列を入力すると、ここに表示されます。</p>
+        </div>
+        <p class="excerpt" id="excerpt" hidden>長い文字列は一部を表示しています。</p>
+      </section>
+
       <section class="controls" aria-label="変換の設定">
         <div class="input-panel">
           <div class="field-heading">
@@ -27,7 +44,7 @@
 
         <div class="slider-panel">
           <div class="field-heading">
-            <label for="progress">変形の度合い</label>
+            <label for="progress">変化度</label>
             <output id="progress-value" for="progress">0%</output>
           </div>
           <input id="progress" type="range" min="0" max="100" step="1" value="0" aria-valuetext="0%（文字列）">
@@ -37,17 +54,10 @@
         </div>
       </section>
 
-      <section class="preview" aria-labelledby="preview-title">
-        <header class="preview-bar">
-          <h2 id="preview-title">プレビュー</h2>
-          <span id="preview-state" class="preview-state">文字列</span>
-        </header>
-        <div class="stage" id="stage">
-          <canvas id="canvas" role="img" aria-label="入力した文字列のプレビュー"></canvas>
-          <p class="empty" id="empty" hidden>文字列を入力すると、ここに表示されます。</p>
-        </div>
-        <p class="excerpt" id="excerpt" hidden>長い文字列は一部を表示しています。</p>
-      </section>
+      <div class="actions">
+        <button type="button" id="download" disabled>画像をダウンロード</button>
+        <button type="button" id="share" disabled>Xでシェア</button>
+      </div>
     </div>
   </main>
 </body>
