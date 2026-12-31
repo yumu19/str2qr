@@ -844,7 +844,7 @@ function downloadImage() {
 
 function shareOnX() {
   const intent = new URL('https://x.com/intent/tweet');
-  intent.searchParams.set('text', `srt2qr｜変化度 ${slider.value}%`);
+  intent.searchParams.set('text', `srt2qrで「${source.value}」をQRコードにしました！ #srt2qr`);
   intent.searchParams.set('url', stateUrl(new URL(location.pathname, location.origin)).href);
   window.open(intent.href, '_blank', 'noopener,noreferrer');
 }

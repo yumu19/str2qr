@@ -43,14 +43,13 @@
         </div>
 
         <div class="slider-panel">
-          <div class="field-heading">
-            <label for="progress">変化度</label>
+          <label class="field-heading" for="progress">変化度</label>
+          <div class="range-labels">
+            <span aria-hidden="true">文字列</span>
             <output id="progress-value" for="progress">0%</output>
+            <span aria-hidden="true">QRコード</span>
           </div>
           <input id="progress" type="range" min="0" max="100" step="1" value="0" aria-valuetext="0%（文字列）">
-          <div class="range-labels" aria-hidden="true">
-            <span>文字列</span><span>QRコード</span>
-          </div>
         </div>
       </section>
 
