@@ -836,14 +836,14 @@ function downloadImage() {
   output.fillRect(0, 0, image.width, image.height);
   output.drawImage(canvas, 0, 0);
   const link = document.createElement('a');
-  link.download = `srt2qr-${slider.value}.png`;
+  link.download = `str2qr-${slider.value}.png`;
   link.href = image.toDataURL('image/png');
   link.click();
 }
 
 function shareOnX() {
   const intent = new URL('https://x.com/intent/tweet');
-  intent.searchParams.set('text', `srt2qrで「${source.value}」をQRコードにしました！ #srt2qr`);
+  intent.searchParams.set('text', `str2qrで「${source.value}」をQRコードにしました！ #str2qr`);
   intent.searchParams.set('url', stateUrl(new URL(location.pathname, location.origin)).href);
   window.open(intent.href, '_blank', 'noopener,noreferrer');
 }
