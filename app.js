@@ -101,8 +101,7 @@ function layoutText(value, width, height, side) {
   const cell = side / columns;
   for (const [i, glyph] of glyphs.entries()) {
     const row = Math.floor(i / columns);
-    const rowLength = Math.min(columns, glyphs.length - row * columns);
-    glyph.gridX = width / 2 + (i % columns - (rowLength - 1) / 2) * cell;
+    glyph.gridX = width / 2 + (i % columns - (columns - 1) / 2) * cell;
     glyph.gridY = height / 2 + (row - (rows - 1) / 2) * cell;
   }
   return { glyphs, size, gridSize: cell * .85, clipped };
